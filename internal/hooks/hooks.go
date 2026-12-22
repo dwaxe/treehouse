@@ -5,7 +5,10 @@ package hooks
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 )
 
 // Run executes each command in commands sequentially in workDir. Each command
@@ -30,6 +33,9 @@ func RunRequired(commands []string, workDir string, stdout, stderr io.Writer) er
 
 func runOne(command, workDir string, stdout, stderr io.Writer) error {
 	cmd := newHookCommand(command)
+	if env := configpath.ChildEnv(); len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.Dir = workDir
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

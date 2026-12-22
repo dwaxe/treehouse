@@ -10,6 +10,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/ui"
 )
 
@@ -41,6 +42,9 @@ func WarnIfRepoHooksIgnored(repoRoot string) {
 }
 
 func warnIfRepoHooksIgnored(w io.Writer, repoRoot string) {
+	if configpath.Selected() != "" {
+		return
+	}
 	path := filepath.Join(repoRoot, "treehouse.toml")
 	var cfg Config
 	md, err := toml.DecodeFile(path, &cfg)

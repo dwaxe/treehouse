@@ -31,6 +31,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/vcs/gitvcs"
 	"github.com/kunchenguid/treehouse/v3/internal/vcs/jjvcs"
 )
@@ -192,9 +193,13 @@ func findMarkerRoot(dir string) (root string, hasJJ, hasGit bool) {
 // treehouse.toml, the "vcs" key of the user-level
 // ~/.config/treehouse/config.toml. The files are read directly here (rather
 // than through internal/config) because config depends on this package.
+// An explicit config selector replaces both file sources.
 func vcsOverride(repoRoot string) string {
 	if v := normalizeVCSNameFrom("TREEHOUSE_VCS", os.Getenv("TREEHOUSE_VCS")); v != "" {
 		return v
+	}
+	if path := configpath.Selected(); path != "" {
+		return vcsFromFile(path)
 	}
 	if v := vcsFromFile(filepath.Join(repoRoot, "treehouse.toml")); v != "" {
 		return v

@@ -5,6 +5,8 @@ import (
 	"os"
 
 	"github.com/fatih/color"
+	"github.com/kunchenguid/treehouse/v3/internal/config"
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/updater"
 	"github.com/spf13/cobra"
 )
@@ -61,7 +63,23 @@ so that multiple AI coding agents can work on the same repo in parallel.`,
 }
 
 func init() {
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("config") && configpath.Flag == "" {
+			return fmt.Errorf("--config requires a non-empty path")
+		}
+		if configpath.Selected() != "" {
+			// Validate path-based recovery operations too: they can otherwise
+			// return a worktree without loading repository config.
+			if _, err := config.LoadGlobal(); err != nil {
+				return fmt.Errorf("failed to load config: %w", err)
+			}
+		}
+		rootCmd.PersistentPreRun(cmd, args)
+		return nil
+	}
 	rootCmd.SetVersionTemplate(`{{.Version}}` + "\n")
+	rootCmd.PersistentFlags().StringVar(&configpath.Flag, "config", "",
+		"Pool config file, overriding TREEHOUSE_CONFIG and default config files")
 	rootCmd.PersistentFlags().StringVar(&rootFlag, "root", "",
 		"Worktree root directory, overriding TREEHOUSE_ROOT and config; relative paths (e.g. \".\" for an in-project pool) resolve from the repo root")
 }

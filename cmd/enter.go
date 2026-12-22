@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kunchenguid/treehouse/v3/internal/config"
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/pool"
 	"github.com/kunchenguid/treehouse/v3/internal/shell"
 	"github.com/kunchenguid/treehouse/v3/internal/ui"
@@ -92,6 +93,7 @@ func enterRunE(cmd *cobra.Command, args []string) error {
 	env := []string{
 		"TREEHOUSE_DIR=" + target.Path,
 	}
+	env = append(env, configpath.ChildEnv()...)
 	if _, err := shell.Spawn(target.Path, env); err != nil {
 		return err
 	}

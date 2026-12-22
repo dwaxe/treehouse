@@ -7,12 +7,16 @@ import (
 	"strconv"
 
 	"github.com/BurntSushi/toml"
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/vcs"
 )
 
 type Config struct {
 	MaxTrees int    `toml:"max_trees"`
 	Root     string `toml:"root"`
+	// IncludeFile replaces committed .worktreeinclude during acquisition.
+	// Relative paths in an explicitly selected config resolve from that file.
+	IncludeFile string `toml:"include_file,omitempty"`
 	// BaseBranch names the branch new and recycled worktrees are cut from.
 	// Empty (the default) infers it from the repository. When set, an
 	// unresolvable branch fails the acquisition instead of falling back.
@@ -154,6 +158,9 @@ func ResolveWorktreePath(flagTemplate string, cfg Config) string {
 }
 
 func Load(repoRoot string) (Config, error) {
+	if path := configpath.Selected(); path != "" {
+		return loadSelected(path)
+	}
 	cfg := DefaultConfig()
 
 	repoPath := filepath.Join(repoRoot, "treehouse.toml")
@@ -190,6 +197,9 @@ func Load(repoRoot string) (Config, error) {
 // It intentionally ignores repo-level config because callers may run without a
 // repository context.
 func LoadGlobal() (Config, error) {
+	if path := configpath.Selected(); path != "" {
+		return loadSelected(path)
+	}
 	cfg := DefaultConfig()
 	userCfg, hasUserConfig, err := loadUser()
 	if err != nil {
@@ -197,6 +207,23 @@ func LoadGlobal() (Config, error) {
 	}
 	if hasUserConfig {
 		cfg = userCfg
+	}
+	return cfg, nil
+}
+
+// loadSelected uses one caller-trusted file, never repo or default user config.
+// Unlike the optional legacy files, an explicit file must exist and be valid.
+func loadSelected(path string) (Config, error) {
+	cfg := DefaultConfig()
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	if cfg.IncludeFile != "" && !filepath.IsAbs(cfg.IncludeFile) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.IncludeFile = filepath.Join(filepath.Dir(abs), cfg.IncludeFile)
 	}
 	return cfg, nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kunchenguid/treehouse/v3/internal/config"
+	"github.com/kunchenguid/treehouse/v3/internal/configpath"
 	"github.com/kunchenguid/treehouse/v3/internal/pool"
 	"github.com/kunchenguid/treehouse/v3/internal/process"
 	"github.com/kunchenguid/treehouse/v3/internal/shell"
@@ -144,6 +145,12 @@ func getRunE(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	if !cmd.Flags().Changed("include-file") && cfg.IncludeFile != "" {
+		manifest, err = os.ReadFile(cfg.IncludeFile)
+		if err != nil {
+			return fmt.Errorf("failed to read include file %q: %w", cfg.IncludeFile, err)
+		}
+	}
 
 	apfsSharing, err := config.ResolveAPFSSharing(getAPFSSharing, cfg)
 	if err != nil {
@@ -188,6 +195,7 @@ func getRunE(cmd *cobra.Command, args []string) error {
 	env := []string{
 		"TREEHOUSE_DIR=" + wtPath,
 	}
+	env = append(env, configpath.ChildEnv()...)
 	_, err = shell.Spawn(wtPath, env)
 
 	// Subshell exited — handle return, but only while the slot still carries
