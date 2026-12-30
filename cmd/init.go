@@ -33,7 +33,10 @@ var initCmd = &cobra.Command{
 		}
 		defer f.Close()
 
-		if err := toml.NewEncoder(f).Encode(config.DefaultConfig()); err != nil {
+	cfg := config.DefaultConfig()
+	// Lifecycle hooks are configured at user scope.
+	cfg.Hooks = config.Hooks{}
+	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
 			return fmt.Errorf("failed to write config: %w", err)
 		}
 
