@@ -232,7 +232,7 @@ func resumeClaim(repoRoot, poolDir string, state *State, opts acquireOptions) (L
 // become the caller's lease, and that grant completes the claim atomically.
 func runAcquisitionHooks(poolDir string, acquired LeaseInfo, postCreate []string, opts acquireOptions) (LeaseInfo, error) {
 	if err := hooks.RunStrict(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr); err != nil {
-		return LeaseInfo{}, fmt.Errorf("post_create failed in %s; worktree quarantined for inspection: %w", acquired.Path, err)
+		return LeaseInfo{}, fmt.Errorf("post_create failed in %s; worktree quarantined for inspection: hook command %w", acquired.Path, err)
 	}
 	err := WithStateLock(poolDir, func() error {
 		state, err := ReadState(poolDir)

@@ -24,7 +24,7 @@ func Run(commands []string, workDir string, stdout, stderr io.Writer) {
 func RunStrict(commands []string, workDir string, stdout, stderr io.Writer) error {
 	for _, command := range commands {
 		if err := runOne(command, workDir, stdout, stderr); err != nil {
-			return fmt.Errorf("%q failed: %w", command, err)
+			return err
 		}
 	}
 	return nil
@@ -42,7 +42,7 @@ func runOne(command, workDir string, stdout, stderr io.Writer) error {
 			exitCode = exitErr.ExitCode()
 		}
 		fmt.Fprintf(stderr, "🌳 hook command failed: %q (exit %d): %v\n", command, exitCode, err)
-		return err
+		return fmt.Errorf("%q failed (exit %d): %w", command, exitCode, err)
 	}
 	return nil
 }

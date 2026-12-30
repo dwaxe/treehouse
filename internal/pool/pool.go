@@ -810,21 +810,33 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 					return fmt.Errorf("failed to create branch %q in %s: %w", opts.branch, wt.Path, branchErr)
 				}
 			}
-			if opts.claimID != "" || publishAfterHooks {
+			holdForSetup := opts.claimID != "" || publishAfterHooks
+			if holdForSetup {
 				if opts.request != nil {
 					opts.request.beginSetup(wt.Path)
 				}
 				claimPhase(&state.Worktrees[i], "hooks")
 				state.Worktrees[i].LeaseID = provisionalLeaseID
-			} else {
+			}
+			pending := state.Worktrees[i]
+			if !holdForSetup {
 				clearLease(&state.Worktrees[i])
 				if err := markAcquired(&state.Worktrees[i], opts); err != nil {
 					return err
 				}
 			}
-			runPostCreate = true
 			acquired = leaseInfoFromEntry(state.Worktrees[i], branch)
-			return persistState(poolDir, state)
+			if err := persistState(poolDir, state); err != nil {
+				// Preserve the completed seed inventory on the quarantined
+				// slot so a later return can clean up files we copied.
+				state.Worktrees[i] = pending
+				if quarantineErr := persistState(poolDir, state); quarantineErr != nil {
+					return fmt.Errorf("%w (quarantine failed: %v)", err, quarantineErr)
+				}
+				return err
+			}
+			runPostCreate = true
+			return nil
 		}
 
 		// No available worktree — create new if pool allows

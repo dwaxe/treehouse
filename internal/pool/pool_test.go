@@ -1490,8 +1490,12 @@ func TestReplacePostCreateReservationProbe(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(state.Worktrees) != 1 || state.Worktrees[0].LeaseID == "" || state.Worktrees[0].LeaseHolder != acquisitionIncompleteLeaseHolder {
+		if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseHolder != acquisitionIncompleteLeaseHolder {
 			return fmt.Errorf("setup ran after acquisition was granted: %+v", state)
+		}
+		wt := &state.Worktrees[0]
+		if (wt.Acquisition == nil) != (wt.LeaseID != "") {
+			return fmt.Errorf("wrong provisional lease identity: %+v", wt)
 		}
 		clearLease(&state.Worktrees[0])
 		if err := markAcquired(&state.Worktrees[0], acquireOptions{lease: true, leaseHolder: "replacement"}); err != nil {
