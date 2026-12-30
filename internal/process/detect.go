@@ -2,7 +2,9 @@ package process
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -53,6 +55,11 @@ func FindProcessesInWorktree(worktreePath string) ([]ProcessInfo, error) {
 	}
 	absWorktree = resolvePath(absWorktree)
 
+	// On Linux, gopsutil reads /proc/<pid>/cwd, which the kernel already
+	// resolves. Skipping EvalSymlinks avoids statting unrelated filesystems
+	// (such as hung network mounts) during a process scan.
+	resolveCwd := runtime.GOOS != "linux"
+
 	var result []ProcessInfo
 
 	for _, p := range procs {
@@ -60,7 +67,7 @@ func FindProcessesInWorktree(worktreePath string) ([]ProcessInfo, error) {
 		if err != nil {
 			continue
 		}
-		if !cwdWithinWorktree(absWorktree, cwd) {
+		if !matchWorktreeCwd(absWorktree, cwd, resolveCwd) {
 			continue
 		}
 		name, _ := p.Name()
@@ -74,12 +81,11 @@ func FindProcessesInWorktree(worktreePath string) ([]ProcessInfo, error) {
 }
 
 // WorktreeContainsCwd reports whether a working directory is the worktree root
-// or a descendant of it, applying the same absolute-path and symlink
-// resolution to both sides that the process scan applies to every process cwd.
-// It is the one definition of that containment test: a caller comparing its own
-// cwd against a stored worktree path has to resolve symlinks for the same
-// reason the scan does, or a pool reached through a symlinked root never
-// matches.
+// or a descendant of it, resolving absolute paths and symlinks on both sides.
+// A caller comparing its own cwd against a stored worktree path still has to
+// resolve symlinks on both sides (unlike the Linux process scan, which reads
+// kernel-resolved /proc/<pid>/cwd), or a pool reached through a symlinked root
+// never matches.
 func WorktreeContainsCwd(worktreePath, cwd string) bool {
 	absWorktree, err := filepath.Abs(worktreePath)
 	if err != nil {
@@ -96,6 +102,12 @@ func WorktreeContainsCwd(worktreePath, cwd string) bool {
 // caller's own directory, wrongly matching every such process whenever the
 // caller runs from inside the worktree.
 func cwdWithinWorktree(absWorktree, cwd string) bool {
+	return matchWorktreeCwd(absWorktree, cwd, true)
+}
+
+// matchWorktreeCwd compares cwd against an already-resolved worktree root,
+// resolving symlinks in cwd only when resolveCwd is true.
+func matchWorktreeCwd(absWorktree, cwd string, resolveCwd bool) bool {
 	if cwd == "" {
 		return false
 	}
@@ -103,21 +115,47 @@ func cwdWithinWorktree(absWorktree, cwd string) bool {
 	if err != nil {
 		return false
 	}
-	absCwd = resolvePath(absCwd)
+	if resolveCwd {
+		absCwd = resolvePath(absCwd)
+	}
 
 	rel, err := filepath.Rel(absWorktree, absCwd)
 	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+
+	// A case-insensitive filesystem can report the physical spelling of a
+	// process cwd even when the configured pool root uses another case.
+	// Only stat a plausible alias: on case-sensitive volumes it may instead
+	// be a different worktree whose processes we must never terminate.
+	for dir := absCwd; ; {
+		if strings.EqualFold(dir, absWorktree) {
+			root, err := os.Stat(absWorktree)
+			if err != nil {
+				return false
+			}
+			candidate, err := os.Stat(dir)
+			return err == nil && os.SameFile(root, candidate)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
 }
+
+var evalSymlinks = filepath.EvalSymlinks
 
 // resolvePath returns the symlink-resolved path, or the input if resolution
 // fails (e.g. path doesn't exist). This lets us match process cwds (which
 // gopsutil returns canonicalized, e.g. /private/var/... on macOS) against
 // caller-supplied worktree paths that may still contain symlinks.
 func resolvePath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+	if resolved, err := evalSymlinks(p); err == nil {
 		return resolved
 	}
 	return p

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunchenguid/treehouse/v3/internal/hooks"
 	"github.com/kunchenguid/treehouse/v3/internal/process"
 	"github.com/kunchenguid/treehouse/v3/internal/vcs"
 )
@@ -52,6 +53,10 @@ type WorktreeStatus struct {
 	Processes []process.ProcessInfo
 	// LeaseID identifies the current acquisition of a leased worktree.
 	LeaseID string
+	// ClaimID and RequestID report the reserved acquisition, including while
+	// checkout or setup is incomplete. Acquisition still verifies the retry.
+	ClaimID   string
+	RequestID string
 	// LeaseHolder is the recorded holder for a leased worktree, if any.
 	LeaseHolder string
 	// LeasedAt records when the current lease was acquired.
@@ -106,6 +111,8 @@ type LeaseInfo struct {
 
 // AcquireOptions controls optional acquisition behavior.
 type AcquireOptions struct {
+	// Request is held until the caller finishes reporting the lease.
+	Request *LeaseRequest `json:",omitempty"`
 	// ClaimID opts a durable lease into idempotent acquisition retries. Use a
 	// unique ID per task and repeat it until return; holder remains a label.
 	ClaimID string
@@ -126,6 +133,9 @@ type AcquireOptions struct {
 	// that already exists. WorktreePath supersedes it, because a template names
 	// every segment of the path including the leaf.
 	UniqueLeaf bool
+	// StrictHooks fails the acquisition when a post_create command fails,
+	// leaving the slot quarantined. False logs the failure and hands it out.
+	StrictHooks bool `json:",omitempty"`
 	// WorktreePath templates the directory a newly created slot is placed in.
 	// Empty keeps the built-in {pool}/{slot}/{repo} layout. It is read only when
 	// a slot is created, so it never moves a worktree already in the pool.
@@ -140,6 +150,7 @@ type AcquireOptions struct {
 
 // acquireOptions controls how Acquire reserves the worktree it hands out.
 type acquireOptions struct {
+	request *leaseRequestState
 	// skipFetch uses existing local refs without contacting origin.
 	skipFetch bool
 	// baseBranch is the explicitly requested base branch, or empty to infer it.
@@ -154,6 +165,8 @@ type acquireOptions struct {
 	// uniqueLeaf makes a newly created worktree's own directory name unique
 	// within the pool instead of the repository name every slot shares.
 	uniqueLeaf bool
+	// strictHooks makes a failing post_create command fail the acquisition.
+	strictHooks bool
 	// lease records a durable, process-independent reservation instead of the
 	// default short-lived owner reservation.
 	lease bool
@@ -167,11 +180,25 @@ type acquireOptions struct {
 	hookStderr io.Writer
 }
 
+// ErrPoolFull matches (errors.Is) every acquisition that failed only because
+// the pool holds max_trees worktrees and none is reusable. Callers use it to
+// add configuration-source advice the pool package cannot know.
+var ErrPoolFull = errors.New("pool is full")
+
+type poolFullError struct{ msg string }
+
+func (e *poolFullError) Error() string        { return e.msg }
+func (e *poolFullError) Is(target error) bool { return target == ErrPoolFull }
+
+func poolFullf(format string, args ...any) error {
+	return &poolFullError{msg: fmt.Sprintf(format, args...)}
+}
+
 // Acquire reserves a clean worktree from the pool with a short-lived owner
 // reservation (the calling process). It is the backing call for the interactive
 // `treehouse get` subshell.
 func Acquire(repoRoot, poolDir string, poolSize int, postCreate []string) (string, error) {
-	return AcquireWithOptions(repoRoot, poolDir, poolSize, postCreate, AcquireOptions{})
+	return AcquireWithOptions(repoRoot, poolDir, poolSize, postCreate, AcquireOptions{StrictHooks: true})
 }
 
 // AcquireWithOptions reserves a clean worktree with optional acquisition behavior.
@@ -185,6 +212,7 @@ func AcquireWithOptions(repoRoot, poolDir string, poolSize int, postCreate []str
 		includeManifest: options.IncludeManifest,
 		apfsSharing:     options.APFSSharing,
 		uniqueLeaf:      options.UniqueLeaf,
+		strictHooks:     options.StrictHooks,
 		hookStdout:      os.Stdout,
 		hookStderr:      os.Stderr,
 	})
@@ -204,12 +232,31 @@ func AcquireLease(repoRoot, poolDir string, poolSize int, postCreate []string, h
 // AcquireLeaseInfo reserves a worktree exactly like AcquireLease and returns
 // the immutable identity and metadata for that acquisition.
 func AcquireLeaseInfo(repoRoot, poolDir string, poolSize int, postCreate []string, holder string) (LeaseInfo, error) {
-	return AcquireLeaseInfoWithOptions(repoRoot, poolDir, poolSize, postCreate, holder, AcquireOptions{})
+	return AcquireLeaseInfoWithOptions(repoRoot, poolDir, poolSize, postCreate, holder, AcquireOptions{StrictHooks: true})
 }
 
 // AcquireLeaseInfoWithOptions reserves a durable lease with optional acquisition behavior.
 func AcquireLeaseInfoWithOptions(repoRoot, poolDir string, poolSize int, postCreate []string, holder string, options AcquireOptions) (LeaseInfo, error) {
+	var request *leaseRequestState
+	if options.Request != nil {
+		if options.ClaimID != "" {
+			return LeaseInfo{}, fmt.Errorf("--claim-id and --request-id are mutually exclusive")
+		}
+		if options.Request.release == nil {
+			return LeaseInfo{}, fmt.Errorf("--request-id lock is not held")
+		}
+		if vcs.BackendNameFor(repoRoot) != "git" {
+			return LeaseInfo{}, fmt.Errorf("--request-id is only supported by the git backend")
+		}
+		if IsQuarantinedLeaseHolder(holder) {
+			return LeaseInfo{}, fmt.Errorf("--request-id cannot use a reserved quarantine label")
+		}
+		// Without it, a retry refuses to create a missing slot directory.
+		commonDir, _ := vcs.CommonGitDir(repoRoot)
+		request = &leaseRequestState{ID: options.Request.id, Options: requestOptions(options, holder), CommonDir: commonDir}
+	}
 	return acquire(repoRoot, poolDir, poolSize, postCreate, acquireOptions{
+		request:         request,
 		skipFetch:       options.SkipFetch,
 		baseBranch:      options.BaseBranch,
 		branch:          options.Branch,
@@ -217,6 +264,7 @@ func AcquireLeaseInfoWithOptions(repoRoot, poolDir string, poolSize int, postCre
 		includeManifest: options.IncludeManifest,
 		apfsSharing:     options.APFSSharing,
 		uniqueLeaf:      options.UniqueLeaf,
+		strictHooks:     options.StrictHooks,
 		lease:           true,
 		leaseHolder:     holder,
 		claimID:         options.ClaimID,
@@ -365,6 +413,11 @@ func freeTemplatedSlot(repoRoot, poolDir string, state State, poolSize int, opts
 		if err != nil {
 			return "", "", err
 		}
+		if owner := reservedPathOwner(state, wtPath, opts.request != nil); owner != "" {
+			fmt.Fprintf(os.Stderr, "🌳 Warning: skipped slot %s because its worktree path %s belongs to slot %s.\n", name, wtPath, owner)
+			occupied = append(occupied, wtPath)
+			continue
+		}
 		_, statErr := os.Lstat(wtPath)
 		if os.IsNotExist(statErr) {
 			return name, wtPath, nil
@@ -377,6 +430,17 @@ func freeTemplatedSlot(repoRoot, poolDir string, state State, poolSize int, opts
 	}
 	return "", "", fmt.Errorf("every worktree path this pool would create already exists (%d checked, %s through %s); treehouse only creates a worktree at a path it can own and never adopts an existing directory. List this repository's worktrees with 'git worktree list' in %s and see the README section on recovering missing pool state to decide what to do with them",
 		len(occupied), occupied[0], occupied[len(occupied)-1], repoRoot)
+}
+
+// reservedPathOwner names the slot already recorded at path, whose directory
+// may not exist yet. A call without a request ID sees only requested slots.
+func reservedPathOwner(state State, path string, keyed bool) string {
+	for _, wt := range state.Worktrees {
+		if (keyed || wt.Request != nil) && pathsOverlap(wt.Path, path) {
+			return wt.Name
+		}
+	}
+	return ""
 }
 
 func reclaimEmptySlotDirectory(path string) error {
@@ -439,6 +503,31 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 			return existing, nil
 		}
 	}
+	if opts.request != nil {
+		var lease LeaseInfo
+		var setup bool
+		err := withPoolLock(poolDir, func() error {
+			state, err := ReadState(poolDir)
+			if err != nil {
+				return err
+			}
+			wt, err := findRequest(&state, opts.request)
+			if err != nil || wt == nil {
+				return err
+			}
+			lease, setup, err = resumeRequest(repoRoot, poolDir, state, wt, opts)
+			return err
+		})
+		if err != nil {
+			return LeaseInfo{}, err
+		}
+		if setup {
+			return finishSetup(poolDir, lease, postCreate, opts)
+		}
+		if lease.LeaseID != "" {
+			return lease, nil
+		}
+	}
 	// Before the fetch and before any slot is inspected, so a template that is
 	// wrong on its own text costs nothing. The placement rules need a slot name
 	// and run under the state lock below.
@@ -478,7 +567,17 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 	commonDir, identityErr := acquisitionCommonGitDir(repoRoot)
 
 	var acquired LeaseInfo
-	runPostCreate := true
+	var runPostCreate bool
+	// Keyed acquisitions keep the quarantine through setup even for
+	// best-effort hooks. A retry must know whether setup finished.
+	publishAfterHooks := opts.claimID == "" && (opts.request != nil || (opts.strictHooks && len(postCreate) > 0))
+	var provisionalLeaseID string
+	if publishAfterHooks {
+		provisionalLeaseID, err = newLeaseID()
+		if err != nil {
+			return LeaseInfo{}, err
+		}
+	}
 
 	err = WithStateLock(poolDir, func() error {
 		state, err := ReadState(poolDir)
@@ -572,8 +671,8 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 				otherClone++
 				continue
 			}
-			inUse, _ := process.IsWorktreeInUse(wt.Path)
-			if inUse {
+			procs, scanErr := findProcessesInWorktree(wt.Path)
+			if len(procs) > 0 || (opts.request != nil && scanErr != nil) {
 				continue
 			}
 			// Skip a slot that carries unlanded work. A crashed or rebooted owner
@@ -611,6 +710,10 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 				pending.Leased = true
 				pending.LeaseHolder = acquisitionIncompleteLeaseHolder
 				pending.LeasedAt = time.Now()
+			} else if opts.request != nil {
+				opts.request.reserve(&state.Worktrees[i], provisionalLeaseID, branch, resetRef, head)
+			}
+			if opts.claimID != "" || opts.request != nil {
 				if err := persistState(poolDir, state); err != nil {
 					return err
 				}
@@ -618,6 +721,17 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 			if err := vcs.ResetWorktreeToRefWithSeededPaths(wt.Path, resetRef, head, true, seededPaths); err != nil {
 				if opts.claimID != "" {
 					return err
+				}
+				if opts.request != nil {
+					// Any other failure may have left files behind, even
+					// ignored ones that no later check would see.
+					if !errors.Is(err, vcs.ErrWorktreeLocked) {
+						return fmt.Errorf("reset failed, %s stays reserved for --request-id %q: %w", wt.Path, opts.request.ID, err)
+					}
+					state.Worktrees[i] = wt
+					if writeErr := persistState(poolDir, state); writeErr != nil {
+						return fmt.Errorf("reset failed, %s remains reserved: %w (state cleanup failed: %v)", wt.Path, err, writeErr)
+					}
 				}
 				if errors.Is(err, vcs.ErrWorktreeLocked) {
 					lockErrors = append(lockErrors, err.Error())
@@ -696,7 +810,19 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 					return fmt.Errorf("failed to create branch %q in %s: %w", opts.branch, wt.Path, branchErr)
 				}
 			}
-			claimPhase(&state.Worktrees[i], "hooks")
+			if opts.claimID != "" || publishAfterHooks {
+				if opts.request != nil {
+					opts.request.beginSetup(wt.Path)
+				}
+				claimPhase(&state.Worktrees[i], "hooks")
+				state.Worktrees[i].LeaseID = provisionalLeaseID
+			} else {
+				clearLease(&state.Worktrees[i])
+				if err := markAcquired(&state.Worktrees[i], opts); err != nil {
+					return err
+				}
+			}
+			runPostCreate = true
 			acquired = leaseInfoFromEntry(state.Worktrees[i], branch)
 			return persistState(poolDir, state)
 		}
@@ -704,19 +830,19 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 		// No available worktree — create new if pool allows
 		if len(state.Worktrees) >= poolSize {
 			if len(lockErrors) > 0 {
-				return fmt.Errorf("all %d worktrees are in use, dirty, or locked (max_trees = %d): %s. Run 'treehouse status' to see details", len(state.Worktrees), poolSize, strings.Join(lockErrors, "; "))
+				return poolFullf("all %d worktrees are in use, dirty, or locked (max_trees = %d): %s. Run 'treehouse status' to see details", len(state.Worktrees), poolSize, strings.Join(lockErrors, "; "))
 			}
 			if otherFlavor > 0 {
-				return fmt.Errorf("all %d worktrees are in use, dirty, or hold the other backend's worktrees (%d %s-flavored; the repository selects %s). Run 'treehouse status' to see details, destroy old-flavor worktrees to migrate the pool, or increase max_trees in treehouse.toml", len(state.Worktrees), otherFlavor, map[string]string{"git": "jj", "jj": "git"}[wantFlavor], wantFlavor)
+				return poolFullf("all %d worktrees are in use, dirty, or hold the other backend's worktrees (%d %s-flavored; the repository selects %s). Run 'treehouse status' to see details, destroy old-flavor worktrees to migrate the pool, or increase max_trees in treehouse.toml", len(state.Worktrees), otherFlavor, map[string]string{"git": "jj", "jj": "git"}[wantFlavor], wantFlavor)
 			}
 			if otherClone > 0 || unverifiedClone > 0 {
 				msg := fmt.Sprintf("all %d worktrees are in use, dirty, or not provably this clone's (%d belong to another clone; %d whose clone identity cannot be verified; max_trees = %d). A worktree is reused only by the clone it belongs to", len(state.Worktrees), otherClone, unverifiedClone, poolSize)
 				if identityErr != nil {
 					msg += fmt.Sprintf(", and this repository's clone identity cannot be verified: %v", identityErr)
 				}
-				return fmt.Errorf("%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", msg)
+				return poolFullf("%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", msg)
 			}
-			return fmt.Errorf("all %d worktrees are in use or dirty (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
+			return poolFullf("all %d worktrees are in use or dirty (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
 		}
 
 		if opts.worktreePath != "" {
@@ -733,10 +859,10 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 		}
 
 		var expectedCommit string
-		if opts.branch != "" || opts.claimID != "" {
+		if opts.branch != "" || opts.request != nil || opts.claimID != "" {
 			expectedCommit, err = vcs.BranchCommit(repoRoot, branch)
 			if err != nil {
-				return fmt.Errorf("failed to resolve base commit for branch %q: %w", opts.branch, err)
+				return fmt.Errorf("failed to resolve base commit for branch %q: %w", branch, err)
 			}
 		}
 
@@ -754,12 +880,20 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 		}
 		if err := beginClaim(repoRoot, &entry, opts, branch, expectedCommit); err != nil {
 			return err
+		} else if opts.request != nil {
+			opts.request.reserve(&entry, provisionalLeaseID, branch, expectedCommit, "")
 		}
 		state.Worktrees = append(state.Worktrees, entry)
 		if err := persistState(poolDir, state); err != nil {
 			return err
 		}
-		if err := vcs.AddWorktree(repoRoot, wtPath, branch); err != nil {
+		if opts.request != nil {
+			// The base may have moved since the commit was recorded.
+			err = vcs.AddWorktreeAtCommit(repoRoot, wtPath, expectedCommit)
+		} else {
+			err = vcs.AddWorktree(repoRoot, wtPath, branch)
+		}
+		if err != nil {
 			if _, statErr := os.Lstat(wtPath); os.IsNotExist(statErr) {
 				state.Worktrees = state.Worktrees[:len(state.Worktrees)-1]
 				if writeErr := WriteState(poolDir, state); writeErr != nil {
@@ -839,7 +973,6 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 				}
 				if cleanupErr := removeWorktree(repoRoot, wtPath); cleanupErr != nil {
 					entry := &state.Worktrees[len(state.Worktrees)-1]
-					clearLease(entry)
 					entry.Leased = true
 					entry.LeaseHolder = "quarantined: branch creation cleanup failed"
 					entry.LeasedAt = time.Now()
@@ -872,16 +1005,141 @@ func acquireOnce(repoRoot, poolDir string, poolSize int, postCreate []string, op
 			}
 		}
 
-		claimPhase(&state.Worktrees[len(state.Worktrees)-1], "hooks")
 		entry = state.Worktrees[len(state.Worktrees)-1]
+		if opts.claimID != "" || publishAfterHooks {
+			if opts.request != nil {
+				opts.request.beginSetup(wtPath)
+			}
+			claimPhase(&entry, "hooks")
+			entry.LeaseID = provisionalLeaseID
+		} else {
+			clearLease(&entry)
+			if err := markAcquired(&entry, opts); err != nil {
+				return err
+			}
+		}
+		state.Worktrees[len(state.Worktrees)-1] = entry
+		runPostCreate = true
 		acquired = leaseInfoFromEntry(entry, branch)
 		return persistState(poolDir, state)
 	})
 	if err != nil {
 		return LeaseInfo{}, err
 	}
-	if runPostCreate {
+	if !runPostCreate {
+		return acquired, nil
+	}
+	if opts.claimID != "" {
 		return runAcquisitionHooks(poolDir, acquired, postCreate, opts)
+	}
+	// Outside the state lock, so hooks can use treehouse themselves.
+	if !publishAfterHooks {
+		hooks.Run(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr)
+		return acquired, nil
+	}
+	return finishSetup(poolDir, acquired, postCreate, opts)
+}
+
+func finishSetup(poolDir string, acquired LeaseInfo, postCreate []string, opts acquireOptions) (LeaseInfo, error) {
+	if !opts.strictHooks {
+		hooks.Run(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr)
+	} else if err := hooks.RunStrict(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr); err != nil {
+		return LeaseInfo{}, failedAcquisition(poolDir, acquired, err, opts.request != nil)
+	}
+	return publishAcquisition(poolDir, acquired, opts)
+}
+
+// StrictHookError reports a strict post_create failure whose slot was still
+// this acquisition's quarantined reservation when the hooks finished. The
+// caller owns the release advice, because it has to be quoted for a shell.
+type StrictHookError struct {
+	Path    string
+	LeaseID string
+	// LeaseHolder is set for a request, whose lease ID outlives the quarantine.
+	LeaseHolder string
+	Err         error
+}
+
+func (e *StrictHookError) Error() string {
+	return fmt.Sprintf("post_create hook %v\nworktree %s is quarantined for inspection", e.Err, e.Path)
+}
+
+func (e *StrictHookError) Unwrap() error { return e.Err }
+
+// failedAcquisition words a strict hook failure from the state as it is now:
+// while the hooks ran, the slot may have been returned and handed to someone
+// else, whom no release advice may point at.
+func failedAcquisition(poolDir string, held LeaseInfo, hookErr error, keyed bool) error {
+	stillHeld := false
+	if err := WithStateLock(poolDir, func() error {
+		state, err := ReadState(poolDir)
+		if err != nil {
+			return err
+		}
+		stillHeld = heldReservation(&state, held) != nil
+		return nil
+	}); err != nil {
+		return fmt.Errorf("post_create hook %w\ncould not check the reservation of %s (%v); run 'treehouse status' before touching it", hookErr, held.Path, err)
+	}
+	if !stillHeld {
+		return fmt.Errorf("post_create hook %w\nreservation changed during post_create; %s is no longer held by this run, so leave it alone and check 'treehouse status'", hookErr, held.Path)
+	}
+	failed := &StrictHookError{Path: held.Path, LeaseID: held.LeaseID, Err: hookErr}
+	if keyed {
+		if procs, err := findProcessesInWorktree(held.Path); err != nil || len(procs) > 0 {
+			return fmt.Errorf("post_create hook %w\n%s stays reserved and is busy or cannot be scanned (processes: %v, error: %v); retry after they exit", hookErr, held.Path, procs, err)
+		}
+		failed.LeaseHolder = held.LeaseHolder
+	}
+	return failed
+}
+
+// heldReservation returns the slot only while it is still exactly the
+// incomplete acquisition recorded in held.
+func heldReservation(state *State, held LeaseInfo) *WorktreeEntry {
+	for i := range state.Worktrees {
+		wt := &state.Worktrees[i]
+		if wt.Path == held.Path && !wt.Destroying && wt.Leased && wt.LeaseID == held.LeaseID {
+			return wt
+		}
+	}
+	return nil
+}
+
+// publishAcquisition grants a slot that was held as an incomplete acquisition,
+// provided nobody has returned, destroyed or re-leased it in the meantime.
+func publishAcquisition(poolDir string, held LeaseInfo, opts acquireOptions) (LeaseInfo, error) {
+	var acquired LeaseInfo
+	err := WithStateLock(poolDir, func() error {
+		state, err := ReadState(poolDir)
+		if err != nil {
+			return fmt.Errorf("could not publish %s, which stays quarantined: %w", held.Path, err)
+		}
+		wt := heldReservation(&state, held)
+		if wt == nil {
+			return fmt.Errorf("reservation changed during post_create; not handing out %s", held.Path)
+		}
+		if opts.request != nil {
+			if wt.Request == nil || wt.Request.ID != opts.request.ID || wt.Request.Options != opts.request.Options ||
+				wt.Request.Phase != "setup" || !wt.SeedInventoryKnown || wt.LeaseHolder != acquisitionIncompleteLeaseHolder {
+				return fmt.Errorf("request changed during post_create; not handing out %s", held.Path)
+			}
+			wt.Request.Phase = "complete"
+			wt.LeaseHolder = opts.leaseHolder
+		} else {
+			clearLease(wt)
+			if err := markAcquired(wt, opts); err != nil {
+				return err
+			}
+		}
+		acquired = leaseInfoFromEntry(*wt, held.BaseBranch)
+		if err := persistState(poolDir, state); err != nil {
+			return fmt.Errorf("could not publish %s, which stays quarantined: %w", held.Path, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return LeaseInfo{}, err
 	}
 	return acquired, nil
 }
@@ -1520,6 +1778,12 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 				ws.LeaseID = wt.LeaseID
 				ws.LeaseHolder = wt.LeaseHolder
 				ws.LeasedAt = wt.LeasedAt
+				if wt.Acquisition != nil {
+					ws.ClaimID = wt.Acquisition.ID
+				}
+				if wt.Request != nil {
+					ws.RequestID = wt.Request.ID
+				}
 			case owned:
 				ws.Status = StatusInUse
 			case scanErr != nil:
@@ -1605,7 +1869,7 @@ func healState(poolDir string, state State) (State, error) {
 	}
 	var healed []WorktreeEntry
 	for _, wt := range state.Worktrees {
-		if _, err := os.Stat(wt.Path); err == nil || wt.Acquisition != nil {
+		if _, err := os.Stat(wt.Path); err == nil || wt.Acquisition != nil || wt.Request != nil {
 			if wt.OwnerPID != 0 && !ownerAlive(wt) {
 				wt.OwnerPID = 0
 				wt.OwnerStartedAt = 0
@@ -1738,6 +2002,7 @@ func reserveOwner(wt *WorktreeEntry) error {
 
 // clearLease removes any durable lease from a worktree entry.
 func clearLease(wt *WorktreeEntry) {
+	wt.Request = nil
 	wt.Leased = false
 	wt.LeaseID = ""
 	wt.LeaseHolder = ""

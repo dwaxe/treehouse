@@ -684,6 +684,112 @@ func TestAcquire_RemovesObsoleteSeedOnReuse(t *testing.T) {
 	assertFileContents(t, filepath.Join(wtPath, "unmanaged.env"), "keep\n")
 }
 
+// Issue #210: an ignored include path that exists in a reused slot but is not
+// in that slot's seed inventory must be refreshed, not fail and quarantine.
+func TestAcquire_ReplacesUninventoriedIncludeFileOnReuse(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	for name, contents := range map[string]string{
+		".gitignore":       "*.env\n",
+		".worktreeinclude": "local.env\n",
+		"local.env":        "main\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "add", ".gitignore", ".worktreeinclude")
+	runGit(t, repoDir, "commit", "-m", "add seed manifest")
+
+	// An empty override seeds nothing, so the file local tooling writes next
+	// is not in the slot's inventory and survives return.
+	first, err := AcquireLeaseInfoWithOptions(repoDir, poolDir, 1, nil, "agent", AcquireOptions{IncludeManifest: []byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtPath := first.Path
+	if err := os.WriteFile(filepath.Join(wtPath, "local.env"), []byte("regenerated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Release(poolDir, wtPath); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContents(t, filepath.Join(wtPath, "local.env"), "regenerated\n")
+
+	reused, err := AcquireLease(repoDir, poolDir, 1, nil, "agent")
+	if err != nil {
+		t.Fatalf("reusing a slot with an existing include file failed: %v", err)
+	}
+	if reused != wtPath {
+		t.Fatalf("acquired %s, want reused %s", reused, wtPath)
+	}
+	assertFileContents(t, filepath.Join(reused, "local.env"), "main\n")
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || state.Worktrees[0].LeaseHolder != "agent" {
+		t.Fatalf("reused slot was not leased to its caller: %#v", state.Worktrees)
+	}
+
+	// The replaced file is now in the inventory, so return removes it.
+	if err := Release(poolDir, reused); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(reused, "local.env")); !os.IsNotExist(err) {
+		t.Fatalf("replaced seed survived return: %v", err)
+	}
+}
+
+// Issue #210, second route: the include file is missing from the main checkout
+// at lease time, so nothing is seeded; tooling then writes it in the slot, and
+// the main checkout gets it before the next lease.
+func TestAcquire_ReplacesIncludeFileWrittenAfterUnseededLease(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	for name, contents := range map[string]string{
+		".gitignore":       "*.env\n",
+		".worktreeinclude": "local.env\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "add", ".gitignore", ".worktreeinclude")
+	runGit(t, repoDir, "commit", "-m", "add seed manifest")
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 1, nil, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(wtPath, "local.env")); !os.IsNotExist(err) {
+		t.Fatalf("missing source was seeded: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtPath, "local.env"), []byte("tooling\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Release(poolDir, wtPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "local.env"), []byte("main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reused, err := AcquireLease(repoDir, poolDir, 1, nil, "agent")
+	if err != nil {
+		t.Fatalf("reusing a slot with an existing include file failed: %v", err)
+	}
+	if reused != wtPath {
+		t.Fatalf("acquired %s, want reused %s", reused, wtPath)
+	}
+	assertFileContents(t, filepath.Join(reused, "local.env"), "main\n")
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || state.Worktrees[0].LeaseHolder != "agent" {
+		t.Fatalf("reused slot was not leased to its caller: %#v", state.Worktrees)
+	}
+}
+
 func TestReleaseRemovesSeedHiddenByLocalManifestCommit(t *testing.T) {
 	repoDir, poolDir := setupLocalRepo(t)
 	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("secret.env\n"), 0o644); err != nil {
@@ -1334,12 +1440,12 @@ func TestAcquire_HookFailureQuarantines(t *testing.T) {
 				} else {
 					path, err = Acquire(repoDir, poolDir, 1, hooks)
 				}
-				if err == nil || !strings.Contains(err.Error(), "post_create") || !strings.Contains(err.Error(), "exit 42") || path != "" {
+				if err == nil || !strings.Contains(err.Error(), "post_create") || !strings.Contains(err.Error(), "exit status 42") || path != "" {
 					t.Fatalf("expected setup failure without a path, got path=%q err=%v", path, err)
 				}
 				for range 2 {
 					statuses, err := List(poolDir)
-					if err != nil || len(statuses) != 1 || statuses[0].Status != StatusLeased || !IsQuarantinedLeaseHolder(statuses[0].LeaseHolder) || statuses[0].LeaseID != "" {
+					if err != nil || len(statuses) != 1 || statuses[0].Status != StatusLeased || !IsQuarantinedLeaseHolder(statuses[0].LeaseHolder) || statuses[0].LeaseID == "" {
 						t.Fatalf("failed setup lost quarantine: %+v, %v", statuses, err)
 					}
 					path = statuses[0].Path
@@ -1384,7 +1490,7 @@ func TestReplacePostCreateReservationProbe(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(state.Worktrees) != 1 || state.Worktrees[0].LeaseID != "" || state.Worktrees[0].LeaseHolder != acquisitionIncompleteLeaseHolder {
+		if len(state.Worktrees) != 1 || state.Worktrees[0].LeaseID == "" || state.Worktrees[0].LeaseHolder != acquisitionIncompleteLeaseHolder {
 			return fmt.Errorf("setup ran after acquisition was granted: %+v", state)
 		}
 		clearLease(&state.Worktrees[0])
@@ -4776,5 +4882,41 @@ func TestReleasePreconditions_LeaseIdentityAndAbsenceAreSeparatePredicates(t *te
 	}
 	if err := ReleaseConditional(poolDir, lease.Path, "", ReleasePreconditions{RequireUnleased: true}, nil); err != nil {
 		t.Fatalf("RequireUnleased on the now-parked worktree must pass: %v", err)
+	}
+}
+
+// A slot explicitly taken over while a strict post_create hook runs belongs to
+// whoever holds it now; the original acquisition must not publish over it.
+// The probe idea is taken from the closed PR #219.
+func TestAcquire_StrictHooksDoNotOverwriteChangedReservation(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	hook := quoteForShell(os.Args[0]) + " -test.run=TestReplaceReservationProbe -- " + quoteForShell(poolDir)
+	lease, err := AcquireLeaseInfoWithOptions(repoDir, poolDir, 1, []string{hook}, "original", AcquireOptions{StrictHooks: true})
+	if err == nil || !strings.Contains(err.Error(), "reservation changed") || lease != (LeaseInfo{}) {
+		t.Fatalf("superseded acquisition succeeded: %+v, %v", lease, err)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 || state.Worktrees[0].LeaseHolder != "replacement" {
+		t.Fatalf("replacement reservation overwritten: %+v, %v", state, err)
+	}
+}
+
+func TestReplaceReservationProbe(t *testing.T) {
+	if len(os.Args) < 2 || os.Args[len(os.Args)-2] != "--" {
+		return
+	}
+	poolDir := os.Args[len(os.Args)-1]
+	if err := WithStateLock(poolDir, func() error {
+		state, err := ReadState(poolDir)
+		if err != nil {
+			return err
+		}
+		clearLease(&state.Worktrees[0])
+		if err := markAcquired(&state.Worktrees[0], acquireOptions{lease: true, leaseHolder: "replacement"}); err != nil {
+			return err
+		}
+		return WriteState(poolDir, state)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

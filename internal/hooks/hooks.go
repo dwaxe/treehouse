@@ -1,5 +1,6 @@
 // Package hooks runs user-configured shell commands at worktree lifecycle
-// points. Commands run sequentially in a given working directory.
+// points. Commands run sequentially in a given working directory. Run logs a
+// failing command and carries on; RunStrict stops there and returns it.
 package hooks
 
 import (
@@ -18,11 +19,12 @@ func Run(commands []string, workDir string, stdout, stderr io.Writer) {
 	}
 }
 
-// RunRequired runs commands like Run, but stops and returns the first failure.
-func RunRequired(commands []string, workDir string, stdout, stderr io.Writer) error {
+// RunStrict runs commands like Run, but stops at the first failure and returns
+// an error naming the failed command.
+func RunStrict(commands []string, workDir string, stdout, stderr io.Writer) error {
 	for _, command := range commands {
 		if err := runOne(command, workDir, stdout, stderr); err != nil {
-			return err
+			return fmt.Errorf("%q failed: %w", command, err)
 		}
 	}
 	return nil
@@ -40,7 +42,7 @@ func runOne(command, workDir string, stdout, stderr io.Writer) error {
 			exitCode = exitErr.ExitCode()
 		}
 		fmt.Fprintf(stderr, "🌳 hook command failed: %q (exit %d): %v\n", command, exitCode, err)
-		return fmt.Errorf("hook command %q failed (exit %d): %w", command, exitCode, err)
+		return err
 	}
 	return nil
 }

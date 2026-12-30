@@ -45,6 +45,8 @@ func validAcquisitionDigest(key []byte, wt WorktreeEntry) bool {
 }
 
 func claimFingerprint(opts acquireOptions, postCreate []string) string {
+	// Leave the new request and strict-hook fields unset so the options encode
+	// exactly as they did in earlier fleet builds.
 	data, _ := json.Marshal(struct {
 		Options AcquireOptions
 		Holder  string
@@ -229,7 +231,7 @@ func resumeClaim(repoRoot, poolDir string, state *State, opts acquireOptions) (L
 // the quarantine and claim open on failure. Only the matching reservation can
 // become the caller's lease, and that grant completes the claim atomically.
 func runAcquisitionHooks(poolDir string, acquired LeaseInfo, postCreate []string, opts acquireOptions) (LeaseInfo, error) {
-	if err := hooks.RunRequired(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr); err != nil {
+	if err := hooks.RunStrict(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr); err != nil {
 		return LeaseInfo{}, fmt.Errorf("post_create failed in %s; worktree quarantined for inspection: %w", acquired.Path, err)
 	}
 	err := WithStateLock(poolDir, func() error {
