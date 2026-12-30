@@ -35,6 +35,8 @@ type statusJSONWorktree struct {
 	RecoveryBackup string              `json:"recovery_backup,omitempty"`
 	Flavor         string              `json:"flavor,omitempty"`
 	LeaseID        string              `json:"lease_id"`
+	ClaimID        string              `json:"claim_id,omitempty"`
+	RequestID      string              `json:"request_id,omitempty"`
 	LeaseHolder    string              `json:"lease_holder"`
 	LeasedAt       *time.Time          `json:"leased_at"`
 	Processes      []statusJSONProcess `json:"processes"`
@@ -76,6 +78,7 @@ var statusCmd = &cobra.Command{
 		magenta := color.New(color.FgMagenta).SprintFunc()
 
 		fmt.Fprintln(os.Stdout, baseBranchLine(repoRoot, cfg, yellow))
+		fmt.Fprintln(os.Stdout, poolLimitLine(repoRoot, cfg, len(worktrees), yellow))
 
 		if len(worktrees) == 0 {
 			fmt.Fprintln(os.Stderr, "🌳 No worktrees in pool.")
@@ -179,6 +182,17 @@ func baseBranchLine(repoRoot string, cfg config.Config, warn func(a ...interface
 	return prefix + cfg.BaseBranch + "  (configured)"
 }
 
+// poolLimitLine reports how many worktrees the pool holds against the
+// effective max_trees, and which layer supplied that maximum. A full pool also
+// says how to raise it. Human output only; status --json stays a bare array.
+func poolLimitLine(repoRoot string, cfg config.Config, count int, warn func(a ...interface{}) string) string {
+	line := fmt.Sprintf("pool  %d/%d worktrees  (max_trees from %s)", count, cfg.MaxTrees, cfg.MaxTreesSource.Describe())
+	if count >= cfg.MaxTrees {
+		line += warn(fmt.Sprintf("\n      full: 'treehouse get' cannot create another worktree unless one is reusable; %s", cfg.MaxTreesSource.RaiseAdvice(repoRoot)))
+	}
+	return line
+}
+
 func writeStatusJSON(worktrees []pool.WorktreeStatus) error {
 	output := make([]statusJSONWorktree, 0, len(worktrees))
 	for _, wt := range worktrees {
@@ -194,6 +208,8 @@ func writeStatusJSON(worktrees []pool.WorktreeStatus) error {
 			RecoveryBackup: wt.RecoveryBackup,
 			Flavor:         wt.Flavor,
 			LeaseID:        wt.LeaseID,
+			ClaimID:        wt.ClaimID,
+			RequestID:      wt.RequestID,
 			LeaseHolder:    wt.LeaseHolder,
 			Processes:      make([]statusJSONProcess, 0, len(wt.Processes)),
 		}

@@ -66,7 +66,7 @@ func TestGetLeasePostCreate(t *testing.T) {
 				if reuse && statuses[0].Path != previous {
 					t.Fatalf("expected reused slot %s, got %+v", previous, statuses)
 				}
-				if fail && (statuses[0].Status == "available" || statuses[0].LeaseID != "" || !strings.HasPrefix(statuses[0].LeaseHolder, "quarantined:")) {
+				if fail && (statuses[0].Status == "available" || statuses[0].LeaseID == "" || !strings.HasPrefix(statuses[0].LeaseHolder, "quarantined:")) {
 					t.Fatalf("failed setup reads as ready: %+v", statuses)
 				}
 				if !fail && (statuses[0].LeaseID == "" || statuses[0].LeaseHolder != "worker") {
